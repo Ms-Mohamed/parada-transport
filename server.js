@@ -1,0 +1,211 @@
+require('dotenv').config();
+const express = require('express');
+const path = require('path');
+const os = require('os');
+const ExcelJS = require('exceljs');
+const { Pool } = require('pg');
+
+const app = express();
+const PORT = process.env.PORT || 3000;
+
+app.use(express.json());
+app.use(express.static(path.join(__dirname, 'public')));
+
+app.get('/', (req, res) => {
+  res.sendFile(path.join(__dirname, 'public', 'index.html'));
+});
+
+// Use standard pg connection (works perfectly with Neon/Vercel)
+const connectionString = process.env.DATABASE_URL || process.env.POSTGRES_URL;
+let pool;
+
+if (connectionString) {
+  pool = new Pool({
+    connectionString,
+    ssl: { rejectUnauthorized: false } // Required for Neon
+  });
+  console.log('✅ Configured Postgres Connection Pool');
+} else {
+  console.warn('⚠️ WARNING: Missing DATABASE_URL or POSTGRES_URL in .env');
+}
+
+// Helper functions for common constraints
+const EDITABLE_FIELDS = ['adresse', 'pointRamassage', 'transport', 'telephone', 'remarques'];
+const REQUIRED_FIELDS = ['adresse', 'pointRamassage', 'telephone'];
+
+function isComplete(rec) {
+  return REQUIRED_FIELDS.every((f) => rec[f] && String(rec[f]).trim() !== '');
+}
+
+// ----------------------------------------------------
+// API ROUTES
+// ----------------------------------------------------
+
+app.get('/api/sections', async (req, res) => {
+  try {
+    const { rows } = await pool.query('SELECT section, adresse, pointRamassage, telephone FROM employees');
+    
+    const bySection = {};
+    for (const r of rows) {
+      if (!bySection[r.section]) bySection[r.section] = { section: r.section, total: 0, remaining: 0 };
+      bySection[r.section].total += 1;
+      if (!isComplete({ adresse: r.adresse, pointRamassage: r.pointramassage, telephone: r.telephone })) {
+        bySection[r.section].remaining += 1;
+      }
+    }
+    const list = Object.values(bySection).sort((a, b) => a.section.localeCompare(b.section));
+    res.json(list);
+  } catch (err) {
+    console.error('Error fetching sections:', err);
+    res.status(500).json({ error: 'server_error' });
+  }
+});
+
+app.get('/api/employees', async (req, res) => {
+  try {
+    const { section } = req.query;
+    let rows;
+    if (section) {
+      const result = await pool.query('SELECT * FROM employees WHERE section = $1 ORDER BY id ASC', [section]);
+      rows = result.rows;
+    } else {
+      const result = await pool.query('SELECT * FROM employees ORDER BY id ASC');
+      rows = result.rows;
+    }
+    
+    res.json(
+      rows.map((r) => ({
+        id: r.id,
+        matricule: r.matricule,
+        nom: r.nom,
+        categorie: r.categorie,
+        complete: isComplete({ adresse: r.adresse, pointRamassage: r.pointramassage, telephone: r.telephone }),
+      }))
+    );
+  } catch (err) {
+    console.error('Error fetching employees:', err);
+    res.status(500).json({ error: 'server_error' });
+  }
+});
+
+app.get('/api/employee/:id', async (req, res) => {
+  try {
+    const { rows } = await pool.query('SELECT * FROM employees WHERE id = $1', [Number(req.params.id)]);
+    if (rows.length === 0) return res.status(404).json({ error: 'not_found' });
+    
+    // Convert column names from lowercase (Postgres default) to expected camelCase
+    const rec = rows[0];
+    res.json({
+      ...rec,
+      pointRamassage: rec.pointramassage,
+      sectionRaw: rec.sectionraw,
+      updatedAt: rec.updatedat
+    });
+  } catch (err) {
+    res.status(500).json({ error: 'server_error' });
+  }
+});
+
+app.put('/api/employee/:id', async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    const { rows } = await pool.query('SELECT * FROM employees WHERE id = $1', [id]);
+    if (rows.length === 0) return res.status(404).json({ error: 'not_found' });
+
+    let adresse = rows[0].adresse;
+    let pointRamassage = rows[0].pointramassage;
+    let transport = rows[0].transport;
+    let telephone = rows[0].telephone;
+    let remarques = rows[0].remarques;
+
+    if (typeof req.body.adresse === 'string') adresse = req.body.adresse.trim();
+    if (typeof req.body.pointRamassage === 'string') pointRamassage = req.body.pointRamassage.trim();
+    if (typeof req.body.transport === 'string') transport = req.body.transport.trim();
+    if (typeof req.body.telephone === 'string') telephone = req.body.telephone.trim();
+    if (typeof req.body.remarques === 'string') remarques = req.body.remarques.trim();
+
+    const updatedAt = new Date().toISOString();
+
+    await pool.query(`
+      UPDATE employees
+      SET adresse = $1, pointRamassage = $2, transport = $3, telephone = $4, remarques = $5, updatedAt = $6
+      WHERE id = $7
+    `, [adresse, pointRamassage, transport, telephone, remarques, updatedAt, id]);
+
+    res.json({ id, adresse, pointRamassage, transport, telephone, remarques, updatedAt });
+  } catch (err) {
+    console.error('Update error:', err);
+    res.status(500).json({ error: 'write_failed' });
+  }
+});
+
+app.post('/api/employee', async (req, res) => {
+  try {
+    const { rows } = await pool.query('SELECT MAX(id) as maxid FROM employees');
+    const maxId = rows[0].maxid || 0;
+    const newId = maxId + 1;
+    
+    const nom = req.body.nom ? req.body.nom.trim() : 'Inconnu';
+    const matricule = req.body.matricule ? req.body.matricule.trim() : '';
+    const section = req.body.section ? req.body.section.trim() : '';
+    const categorie = req.body.categorie ? req.body.categorie.trim() : '';
+    const adresse = req.body.adresse ? req.body.adresse.trim() : '';
+    const pointRamassage = req.body.pointRamassage ? req.body.pointRamassage.trim() : '';
+    const transport = req.body.transport ? req.body.transport.trim() : '';
+    const telephone = req.body.telephone ? req.body.telephone.trim() : '';
+    const remarques = req.body.remarques ? req.body.remarques.trim() : '';
+    const updatedAt = new Date().toISOString();
+
+    await pool.query(`
+      INSERT INTO employees (id, nom, matricule, section, categorie, adresse, pointRamassage, transport, telephone, remarques, updatedAt)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+    `, [newId, nom, matricule, section, categorie, adresse, pointRamassage, transport, telephone, remarques, updatedAt]);
+    
+    res.json({ id: newId, nom, matricule, section, categorie, adresse, pointRamassage, transport, telephone, remarques, updatedAt });
+  } catch (err) {
+    console.error('Create error:', err);
+    res.status(500).json({ error: 'write_failed' });
+  }
+});
+
+app.get('/api/export', async (req, res) => {
+  try {
+    const { rows } = await pool.query('SELECT * FROM employees ORDER BY id ASC');
+    const wb = new ExcelJS.Workbook();
+    const ws = wb.addWorksheet('Transport');
+    ws.addRow(['Matricule', 'Nom et Prénom', 'Section', 'Catégorie', 'Adresse', 'Point de Ramassage', 'Transport', 'Numéro de téléphone', 'Remarques']);
+    ws.getRow(1).font = { bold: true };
+    for (const r of rows) {
+      ws.addRow([r.matricule, r.nom, r.sectionraw || r.section, r.categorie, r.adresse, r.pointramassage, r.transport, r.telephone, r.remarques]);
+    }
+    ws.columns.forEach((col) => { col.width = 20; });
+
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', 'attachment; filename="transport_export.xlsx"');
+    await wb.xlsx.write(res);
+    res.end();
+  } catch (err) {
+    console.error('Export error:', err);
+    res.status(500).json({ error: 'export_failed' });
+  }
+});
+
+function getLocalIp() {
+  const nets = os.networkInterfaces();
+  for (const name of Object.keys(nets)) {
+    for (const net of nets[name]) {
+      if (net.family === 'IPv4' && !net.internal) return net.address;
+    }
+  }
+  return 'localhost';
+}
+
+app.listen(PORT, '0.0.0.0', () => {
+  const ip = getLocalIp();
+  console.log('\n=================================================');
+  console.log('  Server running!');
+  console.log(`  On this computer:  http://localhost:${PORT}`);
+  console.log(`  For colleagues:    http://${ip}:${PORT}`);
+  console.log('  (send them the second link - same WiFi/network required)');
+  console.log('=================================================\n');
+});
