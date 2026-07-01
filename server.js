@@ -209,3 +209,5 @@ app.listen(PORT, '0.0.0.0', () => {
   console.log('  (send them the second link - same WiFi/network required)');
   console.log('=================================================\n');
 });
+
+module.exports = app;
