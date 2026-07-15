@@ -4,6 +4,8 @@ const path = require('path');
 const os = require('os');
 const ExcelJS = require('exceljs');
 const { Pool } = require('pg');
+const jwt = require('jsonwebtoken');
+const rateLimit = require('express-rate-limit');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -22,7 +24,7 @@ let pool;
 if (connectionString) {
   pool = new Pool({
     connectionString,
-    ssl: { rejectUnauthorized: false } // Required for Neon
+    ssl: process.env.NODE_ENV === 'production' ? { rejectUnauthorized: false } : false
   });
   console.log('✅ Configured Postgres Connection Pool');
 } else {
@@ -37,11 +39,44 @@ function isComplete(rec) {
   return REQUIRED_FIELDS.every((f) => rec[f] && String(rec[f]).trim() !== '');
 }
 
+// Rate limiters
+const lookupLimiter = rateLimit({
+  windowMs: 60 * 1000, // 1 minute
+  max: 5,
+  message: { error: 'not_found' }, // Generic message to prevent info leak
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+
+// Admin Auth Middleware
+function authenticateAdmin(req, res, next) {
+  const authHeader = req.headers['authorization'];
+  const token = authHeader && authHeader.split(' ')[1];
+  
+  if (!token) return res.status(401).json({ error: 'unauthorized' });
+  
+  jwt.verify(token, process.env.JWT_SECRET || 'fallback_secret', (err, user) => {
+    if (err) return res.status(403).json({ error: 'forbidden' });
+    req.admin = user;
+    next();
+  });
+}
+
 // ----------------------------------------------------
 // API ROUTES
 // ----------------------------------------------------
 
-app.get('/api/sections', async (req, res) => {
+app.post('/api/admin/login', (req, res) => {
+  const { username, password } = req.body;
+  if ((username === 'admin' || username === 'rh') && password === process.env.ADMIN_PASSWORD) {
+    const token = jwt.sign({ role: 'admin' }, process.env.JWT_SECRET || 'fallback_secret', { expiresIn: '24h' });
+    res.json({ token });
+  } else {
+    res.status(401).json({ error: 'unauthorized' });
+  }
+});
+
+app.get('/api/sections', authenticateAdmin, async (req, res) => {
   try {
     const { rows } = await pool.query('SELECT section, adresse, pointRamassage, telephone FROM employees');
     
@@ -61,7 +96,7 @@ app.get('/api/sections', async (req, res) => {
   }
 });
 
-app.get('/api/employees', async (req, res) => {
+app.get('/api/employees', authenticateAdmin, async (req, res) => {
   try {
     const { section } = req.query;
     let rows;
@@ -78,7 +113,13 @@ app.get('/api/employees', async (req, res) => {
         id: r.id,
         matricule: r.matricule,
         nom: r.nom,
+        section: r.sectionraw || r.section,
         categorie: r.categorie,
+        adresse: r.adresse,
+        pointRamassage: r.pointramassage,
+        transport: r.transport,
+        telephone: r.telephone,
+        remarques: r.remarques,
         complete: isComplete({ adresse: r.adresse, pointRamassage: r.pointramassage, telephone: r.telephone }),
       }))
     );
@@ -88,13 +129,24 @@ app.get('/api/employees', async (req, res) => {
   }
 });
 
-app.get('/api/employee/:id', async (req, res) => {
+app.get('/api/employee/secure', lookupLimiter, async (req, res) => {
   try {
-    const { rows } = await pool.query('SELECT * FROM employees WHERE id = $1', [Number(req.params.id)]);
-    if (rows.length === 0) return res.status(404).json({ error: 'not_found' });
+    const { nom } = req.query;
+    if (!nom) return res.status(404).json({ error: 'not_found' });
+    
+    const nameParts = nom.trim().toUpperCase().split(/\s+/).filter(Boolean);
+    if (nameParts.length === 0) return res.status(404).json({ error: 'not_found' });
+
+    const conditions = nameParts.map((_, i) => `nom ILIKE $${i + 1}`).join(' AND ');
+    const queryParams = nameParts.map(p => `%${p}%`);
+    const { rows } = await pool.query(`SELECT * FROM employees WHERE ${conditions}`, queryParams);
+    
+    const searchWords = nameParts.sort().join(' ');
+    const exactMatch = rows.find(r => (r.nom || '').toUpperCase().split(/\s+/).filter(Boolean).sort().join(' ') === searchWords);
+    if (!exactMatch) return res.status(404).json({ error: 'not_found' });
     
     // Convert column names from lowercase (Postgres default) to expected camelCase
-    const rec = rows[0];
+    const rec = exactMatch;
     res.json({
       ...rec,
       pointRamassage: rec.pointramassage,
@@ -102,15 +154,23 @@ app.get('/api/employee/:id', async (req, res) => {
       updatedAt: rec.updatedat
     });
   } catch (err) {
+    console.error('Lookup error:', err);
     res.status(500).json({ error: 'server_error' });
   }
 });
 
-app.put('/api/employee/:id', async (req, res) => {
+app.put('/api/employee/secure', lookupLimiter, async (req, res) => {
   try {
-    const id = Number(req.params.id);
-    const { rows } = await pool.query('SELECT * FROM employees WHERE id = $1', [id]);
+    const { id, nom } = req.body;
+    if (!id || !nom) return res.status(404).json({ error: 'not_found' });
+
+    const numId = Number(id);
+    const { rows } = await pool.query('SELECT * FROM employees WHERE id = $1', [numId]);
     if (rows.length === 0) return res.status(404).json({ error: 'not_found' });
+
+    const searchWords = nom.trim().toUpperCase().split(/\s+/).filter(Boolean).sort().join(' ');
+    const rowWords = (rows[0].nom || '').toUpperCase().split(/\s+/).filter(Boolean).sort().join(' ');
+    if (searchWords !== rowWords) return res.status(404).json({ error: 'not_found' });
 
     let adresse = rows[0].adresse;
     let pointRamassage = rows[0].pointramassage;
@@ -130,16 +190,16 @@ app.put('/api/employee/:id', async (req, res) => {
       UPDATE employees
       SET adresse = $1, pointRamassage = $2, transport = $3, telephone = $4, remarques = $5, updatedAt = $6
       WHERE id = $7
-    `, [adresse, pointRamassage, transport, telephone, remarques, updatedAt, id]);
+    `, [adresse, pointRamassage, transport, telephone, remarques, updatedAt, numId]);
 
-    res.json({ id, adresse, pointRamassage, transport, telephone, remarques, updatedAt });
+    res.json({ id: numId, adresse, pointRamassage, transport, telephone, remarques, updatedAt });
   } catch (err) {
     console.error('Update error:', err);
     res.status(500).json({ error: 'write_failed' });
   }
 });
 
-app.post('/api/employee', async (req, res) => {
+app.post('/api/employee', authenticateAdmin, async (req, res) => {
   try {
     const { rows } = await pool.query('SELECT MAX(id) as maxid FROM employees');
     const maxId = rows[0].maxid || 0;
@@ -168,7 +228,7 @@ app.post('/api/employee', async (req, res) => {
   }
 });
 
-app.get('/api/export', async (req, res) => {
+app.get('/api/export', authenticateAdmin, async (req, res) => {
   try {
     const { rows } = await pool.query('SELECT * FROM employees ORDER BY id ASC');
     const wb = new ExcelJS.Workbook();

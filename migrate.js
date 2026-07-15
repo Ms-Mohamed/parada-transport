@@ -6,6 +6,13 @@ const path = require('path');
 const DATA_FILE = path.join(__dirname, 'data', 'data.json');
 
 async function run() {
+  if (!process.argv.includes('--confirm-wipe')) {
+    console.error('\n⚠️  WARNING: This script will WIPE all existing data.');
+    console.error('To proceed, you must pass the --confirm-wipe flag:');
+    console.error('  node migrate.js --confirm-wipe\n');
+    process.exit(1);
+  }
+
   const connectionString = process.env.DATABASE_URL || process.env.POSTGRES_URL;
 
   if (!connectionString) {
@@ -15,7 +22,7 @@ async function run() {
 
   const pool = new Pool({
     connectionString,
-    ssl: { rejectUnauthorized: false }
+    ssl: process.env.NODE_ENV === 'production' ? { rejectUnauthorized: false } : false
   });
 
   try {

@@ -16,246 +16,357 @@ function escapeHtml(str) {
 
 async function api(path, options) {
   const res = await fetch(path, options);
-  if (!res.ok) throw new Error('request_failed');
+  if (!res.ok) {
+    if (res.status === 404) throw new Error('not_found');
+    if (res.status === 429) throw new Error('too_many_requests');
+    if (res.status === 401) throw new Error('unauthorized');
+    throw new Error('request_failed');
+  }
   return res.json();
 }
 
-function showToast(message) {
+function showToast(message, isError = false) {
   const el = document.createElement('div');
   el.className = 'toast';
+  if (isError) el.style.backgroundColor = '#ef4444';
   el.textContent = message;
   document.body.appendChild(el);
-  setTimeout(() => el.remove(), 2500);
+  setTimeout(() => el.remove(), 3000);
 }
+
+// Global state
+let currentEmployee = null;
+let adminToken = null;
 
 // ---------- Routing ----------
-function navigateToSections() {
-  location.hash = '';
-}
-function navigateToSection(section) {
-  location.hash = `#section/${encodeURIComponent(section)}`;
-}
-function navigateToEmployee(section, id) {
-  location.hash = `#employee/${encodeURIComponent(section)}/${id}`;
-}
-function navigateToNewEmployee(section) {
-  location.hash = `#new-employee/${encodeURIComponent(section)}`;
-}
-
-window.addEventListener('hashchange', render);
-render();
-
-function render() {
-  const hash = location.hash.slice(1);
-  if (!hash) return renderSections();
-  const parts = hash.split('/');
-  if (parts[0] === 'section') return renderEmployeeList(decodeURIComponent(parts[1]));
-  if (parts[0] === 'employee') return renderEmployeeForm(decodeURIComponent(parts[1]), Number(parts[2]));
-  if (parts[0] === 'new-employee') return renderNewEmployeeForm(decodeURIComponent(parts[1]));
-  renderSections();
-}
-
-// ---------- View: Sections ----------
-async function renderSections() {
-  view.innerHTML = '<div class="empty-state">Chargement...</div>';
-  const sections = await api('/api/sections');
-  if (!sections.length) {
-    view.innerHTML = '<div class="empty-state">Aucune section trouvée.</div>';
-    return;
+function init() {
+  if (adminToken) {
+    renderAdminDashboard();
+  } else if (currentEmployee) {
+    renderEmployeeForm(currentEmployee);
+  } else {
+    renderLogin();
   }
+}
+
+init();
+
+// ---------- View: Login ----------
+function renderLogin() {
   view.innerHTML = `
-    <div class="animate-enter">
-      <div class="grid">
-        ${sections.map((s) => `
-          <button class="section-btn" data-section="${escapeHtml(s.section)}">
-            ${escapeHtml(s.section)}
-            <span class="count ${s.remaining > 0 ? 'remaining' : 'done'}">
-              ${s.remaining > 0 ? `${s.remaining} à compléter` : 'Tout est à jour ✓'}
-            </span>
-          </button>
-        `).join('')}
+    <div class="animate-enter" style="max-width: 680px; margin: 0 auto;">
+      <div class="form-card">
+        <h2>Identification</h2>
+        <p style="margin-bottom: 20px; color: var(--text-muted); font-size: 0.9rem;">
+          Veuillez saisir votre nom complet pour accéder à vos informations.
+        </p>
+        <form id="login-form">
+          <label for="nom">Nom complet *</label>
+          <input type="text" id="nom" placeholder="Ex: John Doe" required />
+
+          <button type="submit" class="submit-btn" id="login-btn">Se connecter</button>
+        </form>
+        <div style="text-align: center; margin-top: 1.5rem;">
+          <a href="#" id="rh-login-link" style="color: var(--primary); text-decoration: none; font-size: 0.85rem; font-weight: 500;">Accès RH</a>
+        </div>
       </div>
     </div>
   `;
-  view.querySelectorAll('.section-btn').forEach((btn) => {
-    btn.addEventListener('click', () => navigateToSection(btn.dataset.section));
+
+  view.querySelector('#login-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const nom = view.querySelector('#nom').value.trim();
+    const btn = view.querySelector('#login-btn');
+    
+    if (!nom) return;
+
+    btn.disabled = true;
+    btn.textContent = 'Vérification...';
+
+    try {
+      const url = `/api/employee/secure?nom=${encodeURIComponent(nom)}`;
+      const emp = await api(url);
+      currentEmployee = emp;
+      // We must keep the credentials typed by the user to use in the PUT request
+      currentEmployee._loginNom = nom;
+      
+      init();
+    } catch (err) {
+      btn.disabled = false;
+      btn.textContent = 'Se connecter';
+      if (err.message === 'not_found') {
+        showToast("Nom introuvable. Vérifiez l'orthographe.", true);
+      } else if (err.message === 'too_many_requests') {
+        showToast('Trop de tentatives. Veuillez patienter.', true);
+      } else {
+        showToast('Erreur de connexion. Réessayez plus tard.', true);
+      }
+    }
+  });
+
+  view.querySelector('#rh-login-link').addEventListener('click', (e) => {
+    e.preventDefault();
+    renderAdminLogin();
   });
 }
 
-// ---------- View: Employee list within a section ----------
-async function renderEmployeeList(section) {
-  view.innerHTML = '<div class="empty-state">Chargement...</div>';
-  const employees = await api(`/api/employees?section=${encodeURIComponent(section)}`);
-
+// ---------- View: Admin Login ----------
+function renderAdminLogin() {
   view.innerHTML = `
-    <div class="animate-enter">
-      <button class="back-btn">&larr; Retour aux sections</button>
-      <h2>${escapeHtml(section)}</h2>
-      <input type="text" class="search-box" placeholder="Rechercher votre nom..." />
-      <button class="add-profile-btn">
-        + Vous n'êtes pas dans la liste ? Créer un profil
-      </button>
-      <ul class="employee-list" id="emp-list"></ul>
+    <div class="animate-enter" style="max-width: 680px; margin: 0 auto;">
+      <button class="back-btn" id="back-to-login">&larr; Retour</button>
+      <div class="form-card">
+        <h2>Accès Ressources Humaines</h2>
+        <p style="margin-bottom: 20px; color: var(--text-muted); font-size: 0.9rem;">
+          Veuillez vous authentifier pour accéder à la base de données.
+        </p>
+        <form id="admin-login-form">
+          <label for="admin-user">Identifiant *</label>
+          <input type="text" id="admin-user" placeholder="Login RH" required />
+
+          <label for="admin-pass">Mot de passe *</label>
+          <input type="password" id="admin-pass" placeholder="Mot de passe" required />
+
+          <button type="submit" class="submit-btn" id="admin-login-btn">Se connecter</button>
+        </form>
+      </div>
     </div>
   `;
 
-  view.querySelector('.back-btn').addEventListener('click', navigateToSections);
-  view.querySelector('.add-profile-btn').addEventListener('click', () => navigateToNewEmployee(section));
-
-  const list = view.querySelector('#emp-list');
-  function draw(items) {
-    if (!items.length) {
-      list.innerHTML = '<div class="empty-state">Aucun résultat.</div>';
-      return;
-    }
-    list.innerHTML = items.map((e) => `
-      <li class="employee-item" data-id="${e.id}">
-        <div>
-          <div class="name">${escapeHtml(e.nom)}</div>
-          <div class="matricule">Matricule: ${escapeHtml(e.matricule || '—')} · ${escapeHtml(e.categorie || '')}</div>
-        </div>
-        <span class="badge ${e.complete ? 'done' : 'remaining'}">${e.complete ? 'Complet' : 'À compléter'}</span>
-      </li>
-    `).join('');
-    list.querySelectorAll('.employee-item').forEach((item) => {
-      item.addEventListener('click', () => navigateToEmployee(section, Number(item.dataset.id)));
-    });
-  }
-  draw(employees);
-
-  view.querySelector('.search-box').addEventListener('input', (e) => {
-    const q = e.target.value.trim().toLowerCase();
-    draw(employees.filter((emp) => emp.nom.toLowerCase().includes(q)));
+  view.querySelector('#back-to-login').addEventListener('click', () => {
+    init();
   });
+
+  view.querySelector('#admin-login-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const username = view.querySelector('#admin-user').value.trim();
+    const password = view.querySelector('#admin-pass').value.trim();
+    const btn = view.querySelector('#admin-login-btn');
+    
+    if (!username || !password) return;
+
+    btn.disabled = true;
+    btn.textContent = 'Connexion...';
+
+    try {
+      const res = await api('/api/admin/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username, password })
+      });
+      adminToken = res.token;
+      init();
+    } catch (err) {
+      btn.disabled = false;
+      btn.textContent = 'Se connecter';
+      if (err.message === 'unauthorized') {
+        showToast('Identifiants RH incorrects.', true);
+      } else {
+        showToast('Erreur de connexion au serveur.', true);
+      }
+    }
+  });
+}
+
+// ---------- View: Admin Dashboard ----------
+async function renderAdminDashboard() {
+  view.innerHTML = `
+    <div class="animate-enter" style="max-width: 1400px; margin: 0 auto; padding: 20px;">
+      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px;">
+        <h2>Base de données Employés</h2>
+        <div>
+          <button class="submit-btn" id="export-btn" style="margin: 0 10px 0 0; padding: 0.5rem 1rem; width: auto; background-color: #10b981;">Exporter (Excel)</button>
+          <button class="back-btn" id="admin-logout-btn" style="margin: 0;">Se déconnecter</button>
+        </div>
+      </div>
+      <div class="form-card" style="padding: 0; overflow-x: auto; width: 100%;">
+        <div id="table-container" style="padding: 20px; text-align: center;">Chargement des données...</div>
+      </div>
+    </div>
+  `;
+
+  view.querySelector('#admin-logout-btn').addEventListener('click', () => {
+    adminToken = null;
+    init();
+  });
+
+  view.querySelector('#export-btn').addEventListener('click', async (e) => {
+    e.preventDefault();
+    const btn = view.querySelector('#export-btn');
+    const oldText = btn.textContent;
+    btn.textContent = 'Exportation...';
+    btn.disabled = true;
+
+    try {
+      const res = await fetch('/api/export', {
+        headers: { 'Authorization': `Bearer ${adminToken}` }
+      });
+      if (!res.ok) throw new Error('Export failed');
+      const blob = await res.blob();
+      const url = window.URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'transport_export.xlsx';
+      document.body.appendChild(a);
+      a.click();
+      window.URL.revokeObjectURL(url);
+      a.remove();
+    } catch (err) {
+      showToast("Erreur lors de l'exportation.", true);
+    } finally {
+      btn.textContent = oldText;
+      btn.disabled = false;
+    }
+  });
+
+  try {
+    const employees = await api('/api/employees', {
+      headers: { 'Authorization': `Bearer ${adminToken}` }
+    });
+
+    let tableHtml = `
+      <table style="width: 100%; border-collapse: collapse; text-align: left; font-size: 0.9rem;">
+        <thead>
+          <tr style="border-bottom: 2px solid #eee;">
+            <th style="padding: 12px; min-width: 150px;">Nom complet</th>
+            <th style="padding: 12px;">Matricule</th>
+            <th style="padding: 12px;">Section</th>
+            <th style="padding: 12px;">Adresse</th>
+            <th style="padding: 12px;">Point Ramassage</th>
+            <th style="padding: 12px;">Transport</th>
+            <th style="padding: 12px;">Téléphone</th>
+          </tr>
+        </thead>
+        <tbody>
+    `;
+
+    employees.forEach(emp => {
+      tableHtml += `
+        <tr style="border-bottom: 1px solid #eee;">
+          <td style="padding: 12px; font-weight: 500; color: #111827;">${escapeHtml(emp.nom)}</td>
+          <td style="padding: 12px;">${escapeHtml(emp.matricule)}</td>
+          <td style="padding: 12px;">${escapeHtml(emp.section)}</td>
+          <td style="padding: 12px;">${escapeHtml(emp.adresse)}</td>
+          <td style="padding: 12px;">${escapeHtml(emp.pointRamassage)}</td>
+          <td style="padding: 12px;">${escapeHtml(emp.transport)}</td>
+          <td style="padding: 12px;">${escapeHtml(emp.telephone)}</td>
+        </tr>
+      `;
+    });
+
+    tableHtml += `</tbody></table>`;
+    view.querySelector('#table-container').innerHTML = tableHtml;
+
+  } catch (err) {
+    view.querySelector('#table-container').innerHTML = `<div style="color: #ef4444;">Erreur de chargement. Veuillez vous reconnecter.</div>`;
+  }
 }
 
 // ---------- View: Employee update form ----------
-async function renderEmployeeForm(section, id) {
-  view.innerHTML = '<div class="empty-state">Chargement...</div>';
-  const emp = await api(`/api/employee/${id}`);
+function renderEmployeeForm(emp) {
+  const needsAdresse = !emp.adresse || emp.adresse.trim() === '';
+  const needsPoint = !emp.pointRamassage || emp.pointRamassage.trim() === '';
+  const needsTel = !emp.telephone || emp.telephone.trim() === '';
+  const needsTransport = !emp.transport || emp.transport.trim() === '';
+
+  const adresseHtml = needsAdresse ? `
+    <label for="adresse">Adresse *</label>
+    <input type="text" id="adresse" value="" placeholder="Votre adresse complète" required />
+  ` : '';
+
+  const pointHtml = needsPoint ? `
+    <label for="pointRamassage">Point de ramassage *</label>
+    <input type="text" id="pointRamassage" value="" placeholder="Ex: Aouama (Dakhla Bouhsain)" required />
+  ` : '';
+
+  const telHtml = needsTel ? `
+    <label for="telephone">Numéro de téléphone *</label>
+    <input type="tel" id="telephone" value="" placeholder="06XXXXXXXX" required />
+  ` : '';
+
+  const transportHtml = needsTransport ? `
+    <label for="transport">Transport (si connu)</label>
+    <input type="text" id="transport" value="" placeholder="Optionnel" />
+  ` : '';
+
+  const needsRemarques = !emp.remarques || emp.remarques.trim() === '';
+  const remarquesHtml = needsRemarques ? `
+    <label for="remarques">Remarques</label>
+    <textarea id="remarques" placeholder="Optionnel"></textarea>
+  ` : '';
+
+  const hasFieldsToUpdate = needsAdresse || needsPoint || needsTel || needsTransport || needsRemarques;
 
   view.innerHTML = `
-    <div class="animate-enter">
-      <button class="back-btn">&larr; Retour à la liste</button>
+    <div class="animate-enter" style="max-width: 680px; margin: 0 auto;">
+      <button class="back-btn" id="logout-btn">&larr; Se déconnecter</button>
       <div class="form-card">
         <h2>${escapeHtml(emp.nom)}</h2>
-        <div class="meta">Matricule: ${escapeHtml(emp.matricule || '—')} · ${escapeHtml(emp.section)} · ${escapeHtml(emp.categorie || '')}</div>
-        <form id="emp-form">
-          <label for="adresse">Adresse *</label>
-          <input type="text" id="adresse" value="${escapeHtml(emp.adresse)}" placeholder="Votre adresse complète" />
-
-          <label for="pointRamassage">Point de ramassage *</label>
-          <input type="text" id="pointRamassage" value="${escapeHtml(emp.pointRamassage)}" placeholder="Ex: Aouama (Dakhla Bouhsain)" />
-
-          <label for="telephone">Numéro de téléphone *</label>
-          <input type="tel" id="telephone" value="${escapeHtml(emp.telephone)}" placeholder="06XXXXXXXX" />
-
-          <label for="transport">Transport (si connu)</label>
-          <input type="text" id="transport" value="${escapeHtml(emp.transport)}" placeholder="Optionnel" />
-
-          <label for="remarques">Remarques</label>
-          <textarea id="remarques" placeholder="Optionnel">${escapeHtml(emp.remarques)}</textarea>
-
-          <button type="submit" class="submit-btn">Enregistrer</button>
-        </form>
+        <div class="meta">Matricule: ${escapeHtml(emp.matricule || '—')} · ${escapeHtml(emp.sectionraw || emp.section || '')} · ${escapeHtml(emp.categorie || '')}</div>
+        
+        ${hasFieldsToUpdate ? `
+          <form id="emp-form">
+            ${adresseHtml}
+            ${pointHtml}
+            ${telHtml}
+            ${transportHtml}
+            ${remarquesHtml}
+            <button type="submit" class="submit-btn" id="save-btn">Enregistrer</button>
+          </form>
+        ` : `
+          <div style="text-align: center; padding: 2rem 0; color: #10b981; font-weight: 500;">
+            <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="margin-bottom: 1rem;"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"></path><polyline points="22 4 12 14.01 9 11.01"></polyline></svg>
+            <p>Toutes vos informations sont à jour !</p>
+          </div>
+        `}
       </div>
     </div>
   `;
 
-  view.querySelector('.back-btn').addEventListener('click', () => navigateToSection(section));
-
-  view.querySelector('#emp-form').addEventListener('submit', async (e) => {
-    e.preventDefault();
-    const payload = {
-      adresse: view.querySelector('#adresse').value,
-      pointRamassage: view.querySelector('#pointRamassage').value,
-      telephone: view.querySelector('#telephone').value,
-      transport: view.querySelector('#transport').value,
-      remarques: view.querySelector('#remarques').value,
-    };
-    if (!payload.adresse || !payload.pointRamassage || !payload.telephone) {
-      alert('Merci de remplir au minimum: Adresse, Point de ramassage, et Téléphone.');
-      return;
-    }
-    await api(`/api/employee/${id}`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    showToast('Enregistré ✓');
-    setTimeout(() => navigateToSection(section), 500);
+  view.querySelector('#logout-btn').addEventListener('click', () => {
+    currentEmployee = null;
+    init();
   });
-}
 
-// ---------- View: Create new employee form ----------
-async function renderNewEmployeeForm(section) {
-  view.innerHTML = `
-    <div class="animate-enter">
-      <button class="back-btn">&larr; Retour à la liste</button>
-      <div class="form-card">
-        <h2>Nouveau Profil</h2>
-        <div class="meta">Section: ${escapeHtml(section)}</div>
-        <form id="new-emp-form">
-          <label for="nom">Nom complet *</label>
-          <input type="text" id="nom" placeholder="Votre nom et prénom" required />
+  if (hasFieldsToUpdate) {
+    view.querySelector('#emp-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const btn = view.querySelector('#save-btn');
+      
+      const payload = {
+        id: emp.id,
+        nom: emp._loginNom,
+        adresse: needsAdresse ? view.querySelector('#adresse').value : emp.adresse,
+        pointRamassage: needsPoint ? view.querySelector('#pointRamassage').value : emp.pointRamassage,
+        telephone: needsTel ? view.querySelector('#telephone').value : emp.telephone,
+        transport: needsTransport ? view.querySelector('#transport').value : emp.transport,
+        remarques: needsRemarques ? view.querySelector('#remarques').value : emp.remarques,
+      };
+      
+      if (!payload.adresse || !payload.pointRamassage || !payload.telephone) {
+        alert('Merci de remplir au minimum: Adresse, Point de ramassage, et Téléphone.');
+        return;
+      }
 
-          <label for="matricule">Matricule</label>
-          <input type="text" id="matricule" placeholder="Optionnel" />
+      btn.disabled = true;
+      btn.textContent = 'Enregistrement...';
 
-          <label for="categorie">Catégorie</label>
-          <input type="text" id="categorie" placeholder="Optionnel (ex: MOI, MOD...)" />
-
-          <label for="adresse">Adresse *</label>
-          <input type="text" id="adresse" placeholder="Votre adresse complète" required />
-
-          <label for="pointRamassage">Point de ramassage *</label>
-          <input type="text" id="pointRamassage" placeholder="Ex: Aouama (Dakhla Bouhsain)" required />
-
-          <label for="telephone">Numéro de téléphone *</label>
-          <input type="tel" id="telephone" placeholder="06XXXXXXXX" required />
-
-          <label for="transport">Transport (si connu)</label>
-          <input type="text" id="transport" placeholder="Optionnel" />
-
-          <label for="remarques">Remarques</label>
-          <textarea id="remarques" placeholder="Optionnel"></textarea>
-
-          <button type="submit" class="submit-btn">Créer et Enregistrer</button>
-        </form>
-      </div>
-    </div>
-  `;
-
-  view.querySelector('.back-btn').addEventListener('click', () => navigateToSection(section));
-
-  view.querySelector('#new-emp-form').addEventListener('submit', async (e) => {
-    e.preventDefault();
-    const payload = {
-      section: section,
-      nom: view.querySelector('#nom').value,
-      matricule: view.querySelector('#matricule').value,
-      categorie: view.querySelector('#categorie').value,
-      adresse: view.querySelector('#adresse').value,
-      pointRamassage: view.querySelector('#pointRamassage').value,
-      telephone: view.querySelector('#telephone').value,
-      transport: view.querySelector('#transport').value,
-      remarques: view.querySelector('#remarques').value,
-    };
-    if (!payload.nom || !payload.adresse || !payload.pointRamassage || !payload.telephone) {
-      alert('Merci de remplir les champs obligatoires (Nom, Adresse, Point de ramassage, et Téléphone).');
-      return;
-    }
-    
-    const submitBtn = view.querySelector('.submit-btn');
-    submitBtn.disabled = true;
-    submitBtn.textContent = 'Création en cours...';
-
-    await api('/api/employee', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
+      try {
+        const updated = await api('/api/employee/secure', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        showToast('Enregistré ✓');
+        // Update local state so filled fields disappear
+        Object.assign(currentEmployee, updated);
+        // Re-render to hide completed fields or show success message
+        init();
+      } catch (err) {
+        btn.disabled = false;
+        btn.textContent = 'Enregistrer';
+        showToast('Erreur lors de la sauvegarde.', true);
+      }
     });
-    showToast('Profil créé et enregistré ✓');
-    setTimeout(() => navigateToSection(section), 500);
-  });
+  }
 }
