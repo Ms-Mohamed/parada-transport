@@ -159,6 +159,43 @@ app.get('/api/employee/secure', lookupLimiter, async (req, res) => {
   }
 });
 
+app.post('/api/employee/register', lookupLimiter, async (req, res) => {
+  try {
+    const nom = req.body.nom ? req.body.nom.trim() : '';
+    if (!nom || nom.length < 3) return res.status(400).json({ error: 'invalid_name' });
+
+    // Check if exactly same name already exists
+    const searchWords = nom.toUpperCase().split(/\s+/).filter(Boolean).sort().join(' ');
+    const { rows: existing } = await pool.query('SELECT * FROM employees');
+    const exactMatch = existing.find(r => (r.nom || '').toUpperCase().split(/\s+/).filter(Boolean).sort().join(' ') === searchWords);
+    if (exactMatch) return res.status(409).json({ error: 'already_exists' });
+
+    // Create new
+    const { rows: maxRows } = await pool.query('SELECT MAX(id) as maxid FROM employees');
+    const newId = (maxRows[0].maxid || 0) + 1;
+    
+    const matricule = req.body.matricule ? req.body.matricule.trim() : '';
+    const section = req.body.section ? req.body.section.trim() : '';
+    const adresse = req.body.adresse ? req.body.adresse.trim() : '';
+    const pointRamassage = req.body.pointRamassage ? req.body.pointRamassage.trim() : '';
+    const telephone = req.body.telephone ? req.body.telephone.trim() : '';
+    const transport = req.body.transport ? req.body.transport.trim() : '';
+    const remarques = req.body.remarques ? req.body.remarques.trim() : '';
+    const updatedAt = new Date().toISOString();
+
+    await pool.query(`
+      INSERT INTO employees (id, nom, matricule, section, adresse, pointRamassage, telephone, transport, remarques, updatedAt)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+    `, [newId, nom, matricule, section, adresse, pointRamassage, telephone, transport, remarques, updatedAt]);
+
+    const newEmp = { id: newId, nom, matricule, section, adresse, pointRamassage, telephone, transport, remarques, updatedAt };
+    res.json(newEmp);
+  } catch (err) {
+    console.error('Register error:', err);
+    res.status(500).json({ error: 'write_failed' });
+  }
+});
+
 app.put('/api/employee/secure', lookupLimiter, async (req, res) => {
   try {
     const { id, nom } = req.body;
@@ -224,6 +261,42 @@ app.post('/api/employee', authenticateAdmin, async (req, res) => {
     res.json({ id: newId, nom, matricule, section, categorie, adresse, pointRamassage, transport, telephone, remarques, updatedAt });
   } catch (err) {
     console.error('Create error:', err);
+    res.status(500).json({ error: 'write_failed' });
+  }
+});
+
+app.delete('/api/employee/:id', authenticateAdmin, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const numId = Number(id);
+    if (!numId) return res.status(400).json({ error: 'invalid_id' });
+
+    const result = await pool.query('DELETE FROM employees WHERE id = $1 RETURNING *', [numId]);
+    if (result.rowCount === 0) return res.status(404).json({ error: 'not_found' });
+
+    res.json({ success: true, deleted: result.rows[0] });
+  } catch (err) {
+    console.error('Delete error:', err);
+    res.status(500).json({ error: 'write_failed' });
+  }
+});
+
+app.post('/api/employee/delete-batch', authenticateAdmin, async (req, res) => {
+  try {
+    const { ids } = req.body;
+    if (!Array.isArray(ids) || ids.length === 0) return res.status(400).json({ error: 'invalid_ids' });
+
+    // Ensure all ids are numbers
+    const numIds = ids.map(Number).filter(id => !isNaN(id));
+    if (numIds.length === 0) return res.status(400).json({ error: 'invalid_ids' });
+
+    // Create parameterized query string like $1, $2, $3...
+    const placeholders = numIds.map((_, i) => `$${i + 1}`).join(', ');
+    const result = await pool.query(`DELETE FROM employees WHERE id IN (${placeholders}) RETURNING id`, numIds);
+
+    res.json({ success: true, deletedCount: result.rowCount });
+  } catch (err) {
+    console.error('Batch Delete error:', err);
     res.status(500).json({ error: 'write_failed' });
   }
 });
